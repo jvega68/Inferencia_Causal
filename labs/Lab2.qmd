@@ -1,0 +1,121 @@
+---
+title: "DML: Ahorro para el retiro"
+author: "Jorge de la Vega"
+lang: es
+date: 12 11 26
+format: 
+  html:
+    embed-resources: true
+    page-layout: full
+editor: source
+editor_options: 
+  chunk_output_type: console
+---
+
+#  Cuentas de ahorro para el retiro. 
+
+En este ejemplo se investigará la relación entre los planes de ahorro financiero y la riqueza de los hogares. La encuesta  de Ingreso y Participación en Programas de 1991 (SIPP) consiste de 9,915 observaciones de finanzas de hogares en hogares con al menos un miembro en edad laboral. 
+
+Chernozhukov y Hansen (2004) investigaron el efecto del tratamiento de participación en el plan 401(k) sobre la riqueza total del hogar. Los datos se incluyen en el paquete `hdm`.
+
+Aquí estimaremos el efecto de tratamiento de participación de 401(k) en la riqueza total de los hogares. Como un primer paso, se dividirán los datos  en la respuesta $Y$ iagual a "total wealth" o `tw`, el tratamiento $Z$ es igual a un indicador binario `p401` que es 1 para aquellos que participan en el plan 401(k) y 0 en otro caso, y un conjunto de controles $x$. 
+
+Por ejemplo las variables `i1:i7` son categorías de ingreso de los hogares, `a1:a7` son categorías para la edad del miembro de referencia del hogar, y las variables remanentes representan información demográfica:
+
+- `hs`: si termino la preparatoria
+- `hown`: si posee una casa
+- `pira`: participa en un plan de ahorro IRA
+- `db`: tiene un plan diferido de pensión 
+
+```{r}
+# install.packages("hdm")
+library(hdm)
+data(pension)
+Y <- pension$tw
+Z <- pension$p401
+x <- pension[, c("i1","i2","i3","i4","i5","i6","i7","inc","a1","a2","a3","a4","a5","fsize","hs",
+                "smcol","col","marr","twoearn","db","pira","hown")]
+x[,"inc"] <- x[,"inc"]/1e4  # cambio de escala del ingreso en diezmiles. 
+```
+
+## Análisis de MCO
+
+Antes de aplicar algun método como lasso, se usará MCO para explorar el efecto del tratamiento. La elección de las variables condicionantes puede tener un impacto grande en la estimación del efecto del tratamiento. Por ejemplo, usando MCO y condicionando en la clase del ingreso exclusivamente da una estimación de efecto de tratamiento de $15,031:
+
+```{r}
+ols <- glm(Y ~ Z + . -1, data = x[,1:7] )
+coef(ols)
+```
+
+Alternativamente, se puede considerar un conjunto muy grande de controles condicionando sobre todas las variables en $x$ y sus interacciones de tres vías. Esto permite relaciones complejas tales como el impacto de la propiedad de una casa en la participación en el plan y la riqueza total que depende de la iteracción entre la edad y el ingreso. Para manejar la matriz de diseño para estas interacciones y ajustar el modelonecesitamos manejar matrices esparcidas y el paquete `gamlr`
+
+```{r}
+library(gamlr)
+xbig <- sparse.model.matrix(~ .^3 -1, data = x)
+dim(xbig) # matriz de dimensiones muy grandes. Consume mucha memoria
+```
+
+Se puede usar el paquete `gamlr` para ajustar la solución MCO para este conjunto gigante de controles  pidiéndo que use una penalización de 0 (haciendo `lambda.set=0`).
+
+```{r}
+# puede tomar mucho tiempo hacer el ajuste. Tomar en cuenta que tarda en convenrger
+system.time(olsbig <- gamlr(cbind(Z,xbig), Y, lambda.start = 0, maxit = 1e6))
+coef(olsbig)[2,,drop = F]
+```
+
+El valor estimado del efecto del tratamiento es $9,995
+
+## Doble residualización
+
+Para aplicar la doble residualización usaremos el modelo con tratamiento binario. Primero se ajusta una regresión logística lasso para predecir $Z$, la indicadora de si el hogar participa en un plan 401(k), y usamos este modelo lasso para predecir y luego residulizar la variable de tratamiento $Z$. 
+
+```{r}
+modelo <- gamlr(xbig, Z, family = "binomial")
+Zhat <- predict(modelo, newdata = xbig, type = "response")[,1]
+par(mfrow=c(1,2))
+plot(modelo)
+boxplot(Zhat ~ Z) # muestra mucha variación
+Zresid <- Z - Zhat
+```
+
+Hay mucha variación residual aun después de condicionar en todas las variables y transformaciones en `xbig`. Esto significa que hay mucha variación  que puede ser usada para identificar el efecto del tratamiento sobre la riqueza total. 
+
+El siguiente paso es residualizar la respuesta (riqueza total) condicional en los controles. 
+
+```{r}
+Yfit <- gamlr(xbig, Z)
+Yhat <- predict(Yfit, newdata = xbig)[,1]
+Yresid <- Y - Yhat
+par(mfrow=c(1,2))
+plot(Yfit)
+plot(Y, Yhat)
+```
+
+El paso final es hacer la regresión de ambos residuales:
+
+```{r}
+glm(Yresid ~ Zresid - 1)
+```
+
+El estimado por este método es $\hat{\tau}=10,117$.
+
+## Ajuste cruzado con `doubleML`
+
+El algoritmo DML se puede ejecutar con la función `doubleML` del paquete `gamlr`. 
+
+```{r}
+set.seed(1)
+dml <- doubleML(xbig, Z, Y, family = "binomial", nfold = 10)
+summary(dml)
+```
+
+Cuando se usa doble ML, es una buena idea usar el estimador de error estándar que permita por heteroscedasticidad. En este ejemplo específico, no tenemos una buena razón para esperar errores con varianza constante en la riqueza total. Podemos obtener un estimador robusto heteroscedástico
+
+```{r}
+library(sandwich)
+library(lmtest)
+coeftest(dml, vcov = vcovHC(dml, "HC0"))
+# intervalo de confianza del 95%
+9498.9 +c(-2,2)*2324.7
+```
+
