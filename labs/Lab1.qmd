@@ -1,0 +1,150 @@
+---
+title: "Experimento"
+author: "Jorge de la Vega"
+lang: es
+date: 12 11 26
+format: 
+  html:
+    embed-resources: true
+    page-layout: full
+editor: source
+editor_options: 
+  chunk_output_type: console
+---
+
+# Experimento de Seguro de Salud de Oregon (OHIE)
+
+En 2008, el estado de Oregon en EUA obtuvo presupuesto para expandir la cobertura de Medicaid, el programa social de los Estados Unidos que provee seguro médico a las personas que no pueden pagar un seguro privado. Como la demanda se esperaba (correctamente) que excediera la oferta, el estado trabajó con investigadores para diseñar una loteria que colocara aleatoriamente la elegibilidad de pertenencia al programa entre la población de bajo ingreso del estado. Esto dio origen al Experimento de Seguro de Salud de Oregon (OHIE), que es un experimento completamente aleatorizado para medir el efecto de tratamiento de la elegibilidad de Medicaid. 
+
+En este experimento puede haber muchos resultados de interés. Como las personas en cada grupo de tratamiento fueron monitoreados por solo 12 meses, no se puede observar la diferencia de largo plazo entre los dos grupos y es difícil extraer conclusiones sobre el efecto del seguro en la salud pública. Pero se puede observar cómo Medicaid cambió el uso de los servicios de salud. Esto es importante tanto para estimar el costo del seguro público expandido como para modelar las mejoras posteriores en la salud pública. Por ejemplo, los investigadores encontraron un pequeño incremento en la hospitalización para aquellos seleccionados en la lotería Medicaid (este es el grupo tratado o seleccionado) pero no hubo incremento en el uso de servicios de emergencias (ER) (de hecho, el estimador puntual indicó una ligera disminución en el uso de ER). Esto ayuda a poner una cota superior en la proyección de los costos. 
+
+Los datos están disponibles en el [repositorio](https://github.com/jvega68/Inferencia_Causal) del curso. Nos interesa el efecto del seguro de salud sobre el incremento de costos y utilización. Nos enfocaremos en el efecto de tratamiento sobre el uso de cuidados primarios. Después de limpiar los datos, se crea una tabla con las siguientes variables:  
+
+- `person_id`: identificador de persona, es la llave en todos los archivos. 
+- `treatment`: en el archivo de descripción, es aleatoria condicional en el número de nombres en la lotería (`numhh_list`).
+- `selected`: Variable binaria, 1 si se seleccionó para aplicar a Medicaid, 0 si no. Esta es la variable que es aleatorizada en la loteria. 
+- `household_id`: algunas personas en el estudio comparten hogar.
+- `numhh`: el número de personas en cada hogar que aplicaron a Medicaid.
+- `doc_any_12m`: es la variable de seguimiento basada en resultados de una encuesta de seguimiento de 12 meses de 23,000 de las 75,000 personas en la muestra. Es 1 para pacientes que vieron un médico de primeros cuidados en los 12 meses de estudio, y es 0 para los que no vieron un médico. Esta es la variable de respuesta. 
+
+
+```{r, message = F}
+library(foreign)  # los archivos originales estan en formato de Stata. 
+library(dplyr)
+
+descr <- read.dta("https://github.com/jvega68/Inferencia_Causal/raw/refs/heads/master/datos/oregonhie_descriptive_vars.dta")  # variables de descripción 
+prgm <- read.dta("https://github.com/jvega68/Inferencia_Causal/raw/refs/heads/master/datos/oregonhie_stateprograms_vars.dta") # variables del programa
+s12 <- read.dta("https://github.com/jvega68/Inferencia_Causal/raw/refs/heads/master/datos/oregonhie_survey12m_vars.dta") # seguimiento de 12 meses
+
+# los datos ya están organizados, corresponden a un renglón por persona en cada archivo. 
+all(s12$person_id == descr$person_id)
+all(s12$person_id == prgm$person_id)
+```
+
+Hacemos un poco de limpieza de los datos, para obtener el resultado de cada paciente junto con la información de su estado de tratamiento. 
+
+```{r}
+P <- descr |> 
+       select(person_id, household_id, numhh_list, treatment) |> 
+       mutate(medicaid = as.numeric(prgm[,"ohp_all_ever_firstn_30sep2009"] == "Enrolled"),
+              selected = as.numeric(treatment == "Selected")) |> 
+       select(-treatment)
+
+levels(P$numhh_list) <- c("1","2","3+")
+
+# La encuesta que realmente importa es la de 12 meses. 
+# Es necesario controlar por el tamaño del hogar (weight_12m) que interactua con el tiempo de regreso a la encuesta. 
+Y <- s12 |>  
+      select(weight_12m, doc_any_12m, doc_num_mod_12m, er_any_12m, er_num_mod_12m,
+	           hosp_any_12m, hosp_num_mod_12m) |> 
+       mutate(doc_any_12m = as.numeric(doc_any_12m == "Yes"),
+              er_any_12m = as.numeric(er_any_12m == "Yes"),
+              hosp_any_12m = as.numeric(hosp_any_12m ==" Yes")) 
+
+
+# smk_ever_12m - num19_12m son fuentes de heterogeneidad (son los factores observados) más descr
+X <- s12[ , 121:147]
+X$dt_returned <- factor(format(s12$dt_returned_12m, "%Y-%m"))
+insurv <- which(s12$sample_12m_resp == "12m mail survey responder")
+X <- X[insurv,]
+Y <- Y[insurv,]
+P <- P[insurv,]
+
+# número de casos faltantes en factores. Vamos a quitar los renglones con datos faltantes.
+sapply(Y, function(y) sum(is.na(y))) 
+nomiss <- which(!apply(Y, 1, function(y) any(is.na(y))) )
+X <- X[nomiss,]
+Y <- Y[nomiss,]
+P <- P[nomiss,]
+
+# extrae los pesos y pegamos doc_any a P
+weights <- Y[,1]
+Y <- Y[,-1]
+
+# Se reemplazan algunos valores ridículos en la encuesta y se elimina num19
+X$hhsize_12m[X$hhsize_12m>10] <- 10
+X$num19_12m <- NULL
+
+# Se organiza para que tenga un texto legible
+P$doc_any_12m <- Y$doc_any_12m # se pueden explorar otras posibles respuestas. Aquí se cambia
+P <- P[, c(1,2,6,5,4,3)] # se reordenan las columnas
+names(P)[6] <- "numhh"
+
+head(P)
+dim(P)
+```
+
+Cada uno de estos 23,107 individuos se registraron en la lotería para tener posibilidad de aplicar a Medicaid. El tratamiento de interés es la variable `selected` que es 1 para cerca del 50%  de las personas que fueron seleccionadas en la lotería. 
+
+```{r}
+table(P$selected)
+```
+
+La variable adicional `medicaid` es 1 si la persona seleccionada (`selected`=1) realmente se registró a Medicaid. No todos los que fueron seleccionados terminaron registrándose: no les importó aplicar, o pudieron haber sido no elegibles por una variedad de razones (por ejemplo, su ingreso pudo ser mayor al esperado por el estado). 
+
+El estimador del ATE es el siguiente:
+```{r}
+ybar <- tapply(P$doc_any_12m, P$selected, mean)
+(ATE = ybar['1'] - ybar['0'])
+```
+
+**Interpretación**: se estima que ser seleccionado en la loteria para solicitar Medicaid lleva a incremento de 6% a la probabilidad (esperanza de una variable binaria) de visitar a un médico de primeros cuidados en el siguiente año. Esta estimación es estadísticamente significativa. El intervalo del 90% de confianza se 
+calcula a continuación.
+
+Podemos obtener el mismo estimador a traves de la regresión:
+
+```{r}
+mod <- glm(doc_any_12m ~ selected, data = P)
+coef(mod)["selected"]
+```
+
+
+Primero obtenemos el error estándar y luego el intervalo de confiazna. 
+```{r}
+nsel <- table(P[,c("selected")])
+yvar <- tapply(P$doc_any_12m, P$selected, var)
+(seATE = sqrt(sum(yvar/nsel)))  # error estándar
+
+ATE + c(-2,2)*seATE # Intervalo de confianza
+```
+
+O bien
+
+```{r}
+summary(mod)
+```
+
+Entonces, Oregon puede planear para este rango de incremento en la consulta de los médicos de primeros cuidados cuando expanda la elegibilidad de Medicaid a una población más amplia, y los modelos que condicionan en el acceso a médicos de primeros cuidados cuando predicen salud pública pueden usar esta información para proyectar los beneficios sociales de incrementar el acceso al seguro de salud. 
+
+
+## Extensiones
+
+Los datos OHIE contienen pesos que se pueden utilizar para mapear de la muestra de individuos en el experimento a la población de tratamiento futura. Por ejemplo, posiblemente las personas jóvenes son más difíciles de contactar en una encuesta telefónica y están subrepresentados en la muestra (tanto en el grupo de tratamiento como de control). Necesitamos preocuparnos de tales diferencias porque los individuos no responden de la misma forma al tratamiento. En este escenario, las medias ponderadas serán más representativas del efecto de tratamiento para una persona media elegible de Oregón  que $\bar{y}_1- \bar{y}_0$. Esta es una forma básica del efecto de tratamiento heterogéneo. Aquí el ajuste hace poca diferencia:
+
+```{r}
+nsel_w <- tapply(weights, P$selected, sum)
+ybar_w <- tapply(weights*P$doc_any_12m, P$selected, sum)/nsel_w
+(ATEweighted <-  ybar_w['1'] - ybar_w['0'])
+```
+
+
